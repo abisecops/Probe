@@ -1,24 +1,73 @@
-name: Probe
+name: Probe CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  build-and-smoke-test:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v3
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -y
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
-      - name: Run Probe
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+
+      - name: Run tests
+        run: go test -race ./...
+
+      - name: Build application
+        run: go build -o probe .
+
+      - name: Smoke test HTTP API with curl
+        shell: bash
         run: |
-          bash probe.sh
+          set -euo pipefail
+          PROBE_ADDR=127.0.0.1:18080 ./probe > /tmp/probe.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:18080/healthz > /tmp/health.json; then
+              break
+            fi
+            sleep 1
+          done
+
+          python3 -c 'import json; assert json.load(open("/tmp/health.json"))["status"] == "ok"'
+
+          curl --fail --silent --show-error \
+            -H 'Content-Type: application/json' \
+            -d '{"targets":["http://127.0.0.1:18080/"]}' \
+            http://127.0.0.1:18080/api/scans > /tmp/scan.json
+
+          scan_id=$(python3 -c 'import json; print(json.load(open("/tmp/scan.json"))["id"])')
+          test -n "$scan_id"
+
+          completed=false
+          for attempt in $(seq 1 20); do
+            curl --fail --silent --show-error \
+              "http://127.0.0.1:18080/api/scans/$scan_id" > /tmp/result.json
+            if python3 -c 'import json,sys; sys.exit(0 if json.load(open("/tmp/result.json"))["status"] == "completed" else 1)'; then
+              completed=true
+              break
+            fi
+            sleep 1
+          done
+
+          test "$completed" = true
+          python3 -c 'import json; d=json.load(open("/tmp/result.json")); assert d["completed"] == 1 and d["results"][0]["status"] == 200, d'
+          echo "Probe health, assessment creation, polling and HTTP result checks passed."
